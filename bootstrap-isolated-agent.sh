@@ -83,6 +83,24 @@ fi
 echo "=== [3/6] Генерация файлов в ${TARGET_DIR} ==="
 mkdir -p "${TARGET_DIR}/cline-data/data/settings" "${WORKSPACE_PATH}"
 
+# Создаем или дополняем .clinerules для предотвращения anti-loop абортов
+CLINERULES_FILE="${WORKSPACE_PATH}/.clinerules"
+if [ ! -f "$CLINERULES_FILE" ]; then
+  cat <<'EOF' > "$CLINERULES_FILE"
+# Agent Rules & Best Practices
+
+## Anti-Loop & Polling Rules (CRITICAL)
+1. NEVER poll long-running background processes or log files using repeated `sleep` commands in separate tool calls (e.g. `sleep 28; tail -f ...`). Cline has a strict anti-loop heuristic that halts execution after 5 identical or near-identical tool calls ("Detected 5 consecutive identical calls; stopping to avoid a loop").
+2. When waiting for a background task or script to finish:
+   - Run the script synchronously if possible.
+   - If running in background, use a SINGLE bash command with a loop to wait:
+     `nohup python3 script.py > out.log 2>&1 & PID=$!; while kill -0 $PID 2>/dev/null; do sleep 10; done; cat out.log`
+   - Or wait on the pid directly: `wait $PID`.
+3. If an automated test or dry-parse run takes 5-10 minutes, execute it with a single blocking command rather than polling logs incrementally.
+EOF
+  echo "Создан ${CLINERULES_FILE} с защитой от циклов ожидания."
+fi
+
 if [ -f "${WORKSPACE_PATH}/requirements.txt" ]; then
   cp "${WORKSPACE_PATH}/requirements.txt" "${TARGET_DIR}/requirements.txt"
   echo "Скопирован ${WORKSPACE_PATH}/requirements.txt"
@@ -214,7 +232,7 @@ cat <<'EOF' > "${TARGET_DIR}/Dockerfile"
 FROM node:22-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git python3 python3-pip python3-venv tmux ca-certificates \
+    git python3 python3-pip python3-venv tmux ca-certificates procps \
     libgtk-3-0 libdbus-glib-1-2 libxt6 libasound2 libnss3 libnspr4 \
     libx11-xcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
     libgbm1 libpango-1.0-0 libcairo2 libatk1.0-0 libatk-bridge2.0-0 \
@@ -287,6 +305,7 @@ services:
 
   agent:
     build: .
+    init: true
     runtime: runsc
     env_file:
       - .env
@@ -394,5 +413,5 @@ $DOCKER exec -i "$AGENT_CID" cline -P anthropic -m "$MODEL_ID" -t 60 "Reply with
 echo
 echo "Готово! Всё установлено в: ${TARGET_DIR}"
 echo "Запуск cline в tmux:"
-echo "  docker exec -it ${AGENT_CID} bash -c 'tmux new -s cline'"
+echo "  docker exec -it \$(cd ${TARGET_DIR} && docker compose ps -q agent) bash -c 'tmux new -s cline'"
 echo "  cline -P anthropic -m \"${MODEL_ID}\" -c /workspace --auto-approve true --compaction agentic --retries 25 -t 86400 \"Выполни задачу в /workspace и не завершай работу, пока проверки не пройдут с exit 0.\""

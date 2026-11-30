@@ -1,0 +1,13 @@
+[Unit]
+Description=Socat bridge for Postgres to isolated docker network (172.20.0.1:5432)
+After=network.target docker.service
+
+[Service]
+Type=simple
+# Replace YOUR_PG_HOST with actual Postgres IP/hostname
+ExecStart=/usr/bin/socat TCP-LISTEN:5432,bind=172.20.0.1,fork,reuseaddr TCP:YOUR_PG_HOST:5432
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

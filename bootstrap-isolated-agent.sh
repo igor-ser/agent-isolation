@@ -83,22 +83,18 @@ fi
 echo "=== [3/6] Генерация файлов в ${TARGET_DIR} ==="
 mkdir -p "${TARGET_DIR}/cline-data/data/settings" "${WORKSPACE_PATH}"
 
-# Создаем или дополняем .clinerules для предотвращения anti-loop абортов
 CLINERULES_FILE="${WORKSPACE_PATH}/.clinerules"
 if [ ! -f "$CLINERULES_FILE" ]; then
   cat <<'EOF' > "$CLINERULES_FILE"
 # Agent Rules & Best Practices
 
-## Anti-Loop & Polling Rules (CRITICAL)
-1. NEVER poll long-running background processes or log files using repeated `sleep` commands in separate tool calls (e.g. `sleep 28; tail -f ...`). Cline has a strict anti-loop heuristic that halts execution after 5 identical or near-identical tool calls ("Detected 5 consecutive identical calls; stopping to avoid a loop").
-2. When waiting for a background task or script to finish:
-   - Run the script synchronously if possible.
-   - If running in background, use a SINGLE bash command with a loop to wait:
-     `nohup python3 script.py > out.log 2>&1 & PID=$!; while kill -0 $PID 2>/dev/null; do sleep 10; done; cat out.log`
-   - Or wait on the pid directly: `wait $PID`.
-3. If an automated test or dry-parse run takes 5-10 minutes, execute it with a single blocking command rather than polling logs incrementally.
+## Execution & Timeout Rules
+1. Shell commands run in foreground with a 1-hour timeout. You DO NOT have a 30-second cap.
+2. NEVER poll background processes using repeated `sleep` loops across multiple turns.
+3. Run test suites, probes, and supervisor scripts as a single blocking foreground command and wait for its completion.
+4. If a script exits with error code 42, inspect the failure, fix the issue in code, verify the single site, and re-run.
 EOF
-  echo "Создан ${CLINERULES_FILE} с защитой от циклов ожидания."
+  echo "Создан ${CLINERULES_FILE} с актуальными правилами."
 fi
 
 if [ -f "${WORKSPACE_PATH}/requirements.txt" ]; then
@@ -251,6 +247,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 RUN npm install -g cline camoufox-agent @upstash/context7-mcp mcp-searxng \
     && camoufox-agent-fetch
 
+# 1. Патч Camoufox (прокси и DNS)
 RUN node -e ' \
   const fs = require("fs"); \
   const patch = (file, from, to) => { \
@@ -275,7 +272,37 @@ RUN node -e ' \
   ); \
 '
 
-RUN echo "globalThis.AI_SDK_LOG_WARNINGS = false;" > /opt/quiet-ai-sdk.cjs
+# 2. Патч Cline: увеличение таймаута команд с 30 сек (3e4) до 1 часа (36e5)
+RUN python3 -c '
+import glob
+for f in glob.glob("/usr/local/lib/node_modules/cline/**/*.js", recursive=True):
+    try:
+        with open(f, "r", encoding="utf-8") as fp:
+            c = fp.read()
+        n = c.replace("bashTimeoutMs??3e4", "bashTimeoutMs??36e5") \
+             .replace("timeoutMs:r=3e4", "timeoutMs:r=36e5") \
+             .replace("timeoutMs??3e4", "timeoutMs??36e5") \
+             .replace("bashTimeoutMs??30000", "bashTimeoutMs??3600000")
+        if n != c:
+            with open(f, "w", encoding="utf-8") as fp:
+                fp.write(n)
+            print("Patched cline command timeout in:", f)
+    except Exception:
+        pass
+'
+
+# 3. Полное подавление спама предупреждений AI SDK
+RUN cat <<'EOF' > /opt/quiet-ai-sdk.cjs
+globalThis.AI_SDK_LOG_WARNINGS = false;
+const origEmit = process.emitWarning;
+process.emitWarning = function(warning, ...args) {
+  const msg = typeof warning === 'string' ? warning : (warning && warning.message ? warning.message : '');
+  if (msg.includes('AI SDK Warning') || msg.includes('maxOutputTokens') || msg.includes('unsupported reasoning')) {
+    return;
+  }
+  return origEmit.call(process, warning, ...args);
+};
+EOF
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
@@ -341,7 +368,7 @@ services:
       resources:
         limits:
           cpus: "2.0"
-          memory: 4G
+          memory: 6G
           pids: 512
     networks:
       isolated_net:
@@ -414,4 +441,3 @@ echo
 echo "Готово! Всё установлено в: ${TARGET_DIR}"
 echo "Запуск cline в tmux:"
 echo "  docker exec -it \$(cd ${TARGET_DIR} && docker compose ps -q agent) bash -c 'tmux new -s cline'"
-echo "  cline -P anthropic -m \"${MODEL_ID}\" -c /workspace --auto-approve true --compaction agentic --retries 25 -t 86400 \"Выполни задачу в /workspace и не завершай работу, пока проверки не пройдут с exit 0.\""

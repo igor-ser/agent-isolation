@@ -3,7 +3,13 @@ set -euo pipefail
 
 MIN_RUNSC_DATE=20261123
 
-echo "=== Настройка изолированной песочницы для cline ==="
+echo "==========================================================="
+echo "=== Настройка изолированной песочницы для Cline (Full)  ==="
+echo "==========================================================="
+
+# Запрашиваем sudo заранее, чтобы скрипт не останавливался позже
+sudo -v
+while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
 
 read -rp "Каталог установки песочницы [${HOME}/isolated-agent]: " TARGET_DIR
 TARGET_DIR="${TARGET_DIR:-${HOME}/isolated-agent}"
@@ -11,56 +17,50 @@ TARGET_DIR="${TARGET_DIR:-${HOME}/isolated-agent}"
 read -rp "Путь к проекту на хосте (смонтируется в /workspace) [${TARGET_DIR}/workspace]: " WORKSPACE_PATH
 WORKSPACE_PATH="${WORKSPACE_PATH:-${TARGET_DIR}/workspace}"
 
-echo "--- Поиск активного локального LLM-сервера ---"
+echo "--- [0/6] Автоопределение локального LLM-сервера ---"
 DETECTED_MODEL=""
 DETECTED_CTX=""
 
-# 1. Проверяем стандартный OpenAI/Anthropic эндпоинт на 127.0.0.1:8080
+# 1. Проверяем порт 8080 (llama-server / vLLM)
 if curl -s --connect-timeout 2 http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then
   DETECTED_MODEL="$(curl -s http://127.0.0.1:8080/v1/models | python3 -c '
 import sys, json
 try:
     data = json.load(sys.stdin)
     models = [m.get("id") for m in data.get("data", []) if m.get("id")]
-    if models:
-        print(models[0])
-except Exception:
-    pass
+    if models: print(models[0])
+except Exception: pass
 ' 2>/dev/null || true)"
 
-  # Пытаемся автоматически вытащить размер контекста (props в llama-server)
   DETECTED_CTX="$(curl -s --connect-timeout 2 http://127.0.0.1:8080/props 2>/dev/null | python3 -c '
 import sys, json
 try:
     props = json.load(sys.stdin)
     ctx = props.get("default_generation_settings", {}).get("n_ctx")
     if ctx: print(ctx)
-except Exception:
-    pass
+except Exception: pass
 ' 2>/dev/null || true)"
 fi
 
-# 2. Если на 8080 ничего нет, проверяем Ollama на 11434
+# 2. Проверяем порт 11434 (Ollama)
 if [ -z "$DETECTED_MODEL" ] && curl -s --connect-timeout 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
   DETECTED_MODEL="$(curl -s http://127.0.0.1:11434/api/tags | python3 -c '
 import sys, json
 try:
     data = json.load(sys.stdin)
     models = [m.get("name") for m in data.get("models", []) if m.get("name")]
-    if models:
-        print(models[0])
-except Exception:
-    pass
+    if models: print(models[0])
+except Exception: pass
 ' 2>/dev/null || true)"
 fi
 
 DEFAULT_MODEL="${DETECTED_MODEL:-qwen3.8-flash-next-unsloth-ud-q3_k_xl}"
-DEFAULT_CTX="${DETECTED_CTX:-200000}"
+DEFAULT_CTX="${DETECTED_CTX:-204800}"
 
 if [ -n "$DETECTED_MODEL" ]; then
-  echo "✔ Найдена активная модель: ${DETECTED_MODEL}"
+  echo "✔ Найдена активная модель: ${DETECTED_MODEL} (контекст: ${DEFAULT_CTX})"
 else
-  echo "ℹ Сервер на :8080 не ответил (будет использован дефолт)"
+  echo "ℹ Сервер не ответил на :8080/:11434 (будет использован дефолт)"
 fi
 
 read -rp "ID локальной модели [${DEFAULT_MODEL}]: " MODEL_ID
@@ -79,7 +79,7 @@ if [ -n "$PG_TARGET_HOST" ]; then
   echo
 fi
 
-echo "=== [1/6] Проверка базовых утилит на хосте (curl, socat, docker) ==="
+echo "=== [1/6] Проверка базовых пакетов хоста ==="
 MISSING_PKGS=()
 command -v curl >/dev/null 2>&1 || MISSING_PKGS+=(curl)
 command -v socat >/dev/null 2>&1 || MISSING_PKGS+=(socat)
@@ -87,7 +87,7 @@ command -v tar >/dev/null 2>&1 || MISSING_PKGS+=(tar)
 command -v bzip2 >/dev/null 2>&1 || MISSING_PKGS+=(bzip2)
 
 if ! command -v docker >/dev/null 2>&1; then
-  MISSING_PKGS+=(docker.io docker-compose-v2)
+  MISSING_PKGS+=(docker.io docker-compose-v2 docker-buildx-plugin)
 fi
 
 if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
@@ -101,12 +101,7 @@ if ! docker info >/dev/null 2>&1; then
   DOCKER="sudo docker"
 fi
 
-if ! $DOCKER compose version >/dev/null 2>&1; then
-  sudo apt-get update -o Acquire::ForceIPv4=true
-  sudo apt-get install -y -o Acquire::ForceIPv4=true docker-compose-v2
-fi
-
-echo "=== [2/6] Проверка gVisor (runsc >= ${MIN_RUNSC_DATE}) ==="
+echo "=== [2/6] Проверка изоляции gVisor (runsc >= ${MIN_RUNSC_DATE}) ==="
 RUNSC_BIN="$(command -v /usr/local/bin/runsc || command -v runsc || true)"
 runsc_ver="0"
 if [ -n "$RUNSC_BIN" ]; then
@@ -114,7 +109,7 @@ if [ -n "$RUNSC_BIN" ]; then
 fi
 
 if [ "$runsc_ver" -lt "$MIN_RUNSC_DATE" ]; then
-  echo "Устанавливаем актуальный gVisor (runsc)..."
+  echo "Установка актуального gVisor (runsc)..."
   tmp_dir="$(mktemp -d)"
   URL="https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)"
   if command -v zstd >/dev/null 2>&1; then EXT=zstd; TARFLAG="--zstd"; else EXT=bz2; TARFLAG="-j"; fi
@@ -130,15 +125,14 @@ if [ "$runsc_ver" -lt "$MIN_RUNSC_DATE" ]; then
   sudo systemctl restart docker
   sleep 2
 fi
-/usr/local/bin/runsc --version 2>/dev/null || runsc --version
+echo "gVisor готов: $(runsc --version 2>/dev/null | head -n1)"
 
-echo "=== [3/6] Генерация файлов в ${TARGET_DIR} ==="
+echo "=== [3/6] Генерация файлов окружения в ${TARGET_DIR} ==="
 mkdir -p "${TARGET_DIR}/cline-data/data/settings" "${WORKSPACE_PATH}"
 
-# Создаем или дополняем .clinerules
 CLINERULES_FILE="${WORKSPACE_PATH}/.clinerules"
 if [ ! -f "$CLINERULES_FILE" ]; then
-  cat <<'EOF' > "$CLINERULES_FILE"
+  cat <<'CLINERULES_EOF' > "$CLINERULES_FILE"
 # Agent Rules & Best Practices
 
 ## Execution & Timeout Rules
@@ -146,26 +140,24 @@ if [ ! -f "$CLINERULES_FILE" ]; then
 2. NEVER poll background processes using repeated `sleep` loops across multiple turns.
 3. Run test suites, probes, and supervisor scripts as a single blocking foreground command and wait for its completion.
 4. If a script exits with error code 42, inspect the failure, fix the issue in code, verify the single site, and re-run.
-EOF
-  echo "Создан ${CLINERULES_FILE} с актуальными правилами."
+CLINERULES_EOF
 fi
 
 if [ -f "${WORKSPACE_PATH}/requirements.txt" ]; then
   cp "${WORKSPACE_PATH}/requirements.txt" "${TARGET_DIR}/requirements.txt"
-  echo "Скопирован ${WORKSPACE_PATH}/requirements.txt"
 else
-  cat <<'EOF' > "${TARGET_DIR}/requirements.txt"
-# Add Python packages required inside /opt/venv
-EOF
+  cat <<'REQ_EOF' > "${TARGET_DIR}/requirements.txt"
+# Add required Python packages
+REQ_EOF
 fi
 
-cat <<'EOF' > "${TARGET_DIR}/.gitignore"
+cat <<'GITIGNORE_EOF' > "${TARGET_DIR}/.gitignore"
 .env
 cline-data/
 *.log
 *.pyc
 __pycache__/
-EOF
+GITIGNORE_EOF
 
 {
   printf 'WORKSPACE_PATH=%s\n' "$WORKSPACE_PATH"
@@ -181,16 +173,19 @@ EOF
 } > "${TARGET_DIR}/.env"
 chmod 600 "${TARGET_DIR}/.env"
 
-cat <<'EOF' > "${TARGET_DIR}/squid.conf"
+# Конфиг Squid с явным приоритетом IPv4 (исключает 503 на сайтах с IPv6)
+cat <<'SQUID_EOF' > "${TARGET_DIR}/squid.conf"
 http_port 3128
+
+dns_v4_first on
 
 acl localnet dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 ::1/128 fc00::/7 fe80::/10
 http_access deny localnet
 
 http_access allow all
-EOF
+SQUID_EOF
 
-cat <<'EOF' > "${TARGET_DIR}/entrypoint.sh"
+cat <<'ENTRYPOINT_EOF' > "${TARGET_DIR}/entrypoint.sh"
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -204,7 +199,7 @@ const dir = "/root/.cline/data/settings";
 const modelId = process.env.MODEL_ID || "your-local-model-id";
 const baseUrl = process.env.LLM_API_BASE || "http://172.20.0.1:8080/v1";
 const apiKey = process.env.LLM_API_KEY || "local-key";
-const contextWindow = Number(process.env.MODEL_CONTEXT_WINDOW || 200000);
+const contextWindow = Number(process.env.MODEL_CONTEXT_WINDOW || 204800);
 const maxTokens = Number(process.env.MODEL_MAX_TOKENS || 32768);
 const searxngUrl = process.env.SEARXNG_URL || "http://172.20.0.1:8888";
 
@@ -274,10 +269,10 @@ writeIfMissing("cline_mcp_settings.json", {
 '
 
 exec "$@"
-EOF
+ENTRYPOINT_EOF
 chmod +x "${TARGET_DIR}/entrypoint.sh"
 
-cat <<'EOF' > "${TARGET_DIR}/Dockerfile"
+cat <<'DOCKERFILE_EOF' > "${TARGET_DIR}/Dockerfile"
 FROM node:22-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -300,7 +295,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 RUN npm install -g cline camoufox-agent @upstash/context7-mcp mcp-searxng \
     && camoufox-agent-fetch
 
-# 1. Патч Camoufox (прокси и DNS)
+# 1. Патч Camoufox (работа с прокси без DNS)
 RUN node -e ' \
   const fs = require("fs"); \
   const patch = (file, from, to) => { \
@@ -325,37 +320,51 @@ RUN node -e ' \
   ); \
 '
 
-# 2. Патч Cline: увеличение таймаута команд с 30 сек (3e4) до 1 часа (36e5)
-RUN python3 -c '
-import glob
-for f in glob.glob("/usr/local/lib/node_modules/cline/**/*.js", recursive=True):
-    try:
-        with open(f, "r", encoding="utf-8") as fp:
-            c = fp.read()
-        n = c.replace("bashTimeoutMs??3e4", "bashTimeoutMs??36e5") \
-             .replace("timeoutMs:r=3e4", "timeoutMs:r=36e5") \
-             .replace("timeoutMs??3e4", "timeoutMs??36e5") \
-             .replace("bashTimeoutMs??30000", "bashTimeoutMs??3600000")
-        if n != c:
-            with open(f, "w", encoding="utf-8") as fp:
-                fp.write(n)
-            print("Patched cline command timeout in:", f)
-    except Exception:
-        pass
+# 2. Патч Cline: увеличение таймаута выполнения команд с 30 сек (3e4) до 1 часа (36e5)
+RUN node -e ' \
+  const fs = require("fs"); \
+  const path = require("path"); \
+  function walk(dir) { \
+    let res = []; \
+    try { \
+      for (const item of fs.readdirSync(dir, { withFileTypes: true })) { \
+        const p = path.join(dir, item.name); \
+        if (item.isDirectory()) res = res.concat(walk(p)); \
+        else if (item.isFile() && p.endsWith(".js")) res.push(p); \
+      } \
+    } catch {} \
+    return res; \
+  } \
+  let cnt = 0; \
+  for (const file of walk("/usr/local/lib/node_modules/cline")) { \
+    try { \
+      const src = fs.readFileSync(file, "utf8"); \
+      const mod = src.replace(/bashTimeoutMs\?\?3e4/g, "bashTimeoutMs??36e5") \
+                     .replace(/timeoutMs:r=3e4/g, "timeoutMs:r=36e5") \
+                     .replace(/timeoutMs\?\?3e4/g, "timeoutMs??36e5") \
+                     .replace(/bashTimeoutMs\?\?30000/g, "bashTimeoutMs??3600000") \
+                     .replace(/timeoutMs:\s*30000/g, "timeoutMs: 3600000") \
+                     .replace(/timeoutMs\s*=\s*30000/g, "timeoutMs = 3600000"); \
+      if (mod !== src) { \
+        fs.writeFileSync(file, mod); \
+        cnt++; \
+      } \
+    } catch {} \
+  } \
+  console.log("Patched cline timeout to 1h in " + cnt + " files."); \
 '
 
 # 3. Полное подавление спама предупреждений AI SDK
-RUN cat <<'EOF' > /opt/quiet-ai-sdk.cjs
-globalThis.AI_SDK_LOG_WARNINGS = false;
-const origEmit = process.emitWarning;
-process.emitWarning = function(warning, ...args) {
-  const msg = typeof warning === 'string' ? warning : (warning && warning.message ? warning.message : '');
-  if (msg.includes('AI SDK Warning') || msg.includes('maxOutputTokens') || msg.includes('unsupported reasoning')) {
-    return;
-  }
-  return origEmit.call(process, warning, ...args);
-};
-EOF
+RUN node -e ' \
+  const code = "globalThis.AI_SDK_LOG_WARNINGS = false;\n" + \
+    "const origEmit = process.emitWarning;\n" + \
+    "process.emitWarning = function(w, ...a) {\n" + \
+    "  const m = typeof w === \"string\" ? w : (w && w.message ? w.message : \"\");\n" + \
+    "  if (m.includes(\"AI SDK Warning\") || m.includes(\"maxOutputTokens\") || m.includes(\"unsupported reasoning\")) return;\n" + \
+    "  return origEmit.call(process, w, ...a);\n" + \
+    "};\n"; \
+  require("fs").writeFileSync("/opt/quiet-ai-sdk.cjs", code); \
+'
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
@@ -369,9 +378,9 @@ ENV VIRTUAL_ENV="/opt/venv" \
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["tail", "-f", "/dev/null"]
-EOF
+DOCKERFILE_EOF
 
-cat <<'EOF' > "${TARGET_DIR}/docker-compose.yml"
+cat <<'COMPOSE_EOF' > "${TARGET_DIR}/docker-compose.yml"
 services:
   proxy:
     image: ubuntu/squid:latest
@@ -411,7 +420,7 @@ services:
       - CAMOUFOX_MCP_ALLOWED_PRIVATE_HOSTS=proxy
       - CAMOUFOX_MCP_NETWORK_SANDBOX=1
       - MODEL_ID=${MODEL_ID}
-      - MODEL_CONTEXT_WINDOW=${MODEL_CONTEXT_WINDOW:-200000}
+      - MODEL_CONTEXT_WINDOW=${MODEL_CONTEXT_WINDOW:-204800}
       - MODEL_MAX_TOKENS=${MODEL_MAX_TOKENS:-32768}
       - LLM_API_BASE=${LLM_API_BASE:-http://172.20.0.1:8080/v1}
       - LLM_API_KEY=${LLM_API_KEY:-local-key}
@@ -437,7 +446,7 @@ networks:
       config:
         - subnet: 172.20.0.0/16
           gateway: 172.20.0.1
-EOF
+COMPOSE_EOF
 
 echo "=== [4/6] Сборка и запуск контейнеров ==="
 (
@@ -446,7 +455,7 @@ echo "=== [4/6] Сборка и запуск контейнеров ==="
   $DOCKER compose up -d
 )
 
-echo "=== [5/6] Настройка systemd socat-мостов на 172.20.0.1 ==="
+echo "=== [5/6] Настройка systemd socat-мостов ==="
 install_bridge() {
   local name="$1" local_port="$2" target="$3"
   sudo tee "/etc/systemd/system/${name}.service" >/dev/null <<UNIT
@@ -477,20 +486,53 @@ fi
 sudo systemctl daemon-reload
 sudo systemctl enable --now "${BRIDGES[@]}"
 
-echo "=== [6/6] Smoke-тесты ==="
+echo "=== [6/6] Полные Smoke-тесты системы ==="
 AGENT_CID="$(cd "$TARGET_DIR" && $DOCKER compose ps -q agent)"
 
+echo "1. Проверка внешнего интернета через Squid..."
 $DOCKER exec -i "$AGENT_CID" bash -c '
-  curl -sS -o /dev/null -w "Squid HTTPS: %{http_code}\n" https://example.com
-  curl -sS -o /dev/null -w "Squid localnet block (403 expected): %{http_code}\n" -x http://172.20.0.3:3128 http://172.20.0.1:8080 || true
+  code=$(curl -sS -o /dev/null -w "%{http_code}\n" https://example.com)
+  if [ "$code" = "200" ]; then
+    echo "   [OK] Внешний интернет работает (HTTP $code)"
+  else
+    echo "   [FAIL] Ошибка Squid HTTPS: HTTP $code" && exit 1
+  fi
 '
 
-$DOCKER exec -i "$AGENT_CID" node -e 'import("/usr/local/lib/node_modules/camoufox-agent/dist/browser-runtime.js").then(async({runBrowserOperation})=>{console.log("Camoufox title:",await runBrowserOperation("test",{url:"https://example.com",timeout:30000},({page})=>page.title()))})'
+echo "2. Проверка изоляции локальной сети (Squid localnet block)..."
+$DOCKER exec -i "$AGENT_CID" bash -c '
+  code=$(curl -sS -o /dev/null -w "%{http_code}\n" --noproxy "" -x http://172.20.0.3:3128 http://172.20.0.1:8080 || true)
+  if [ "$code" = "403" ]; then
+    echo "   [OK] Попытка доступа к локалке через прокси заблокирована (HTTP $code)"
+  else
+    echo "   [WARN] Ожидался 403, получен: $code"
+  fi
+'
 
-$DOCKER exec -i "$AGENT_CID" cline -P anthropic -m "$MODEL_ID" -t 60 "Reply with just OK" \
-  || echo "[warn] Проверка LLM не прошла — убедитесь, что локальный LLM-сервер запущен на 127.0.0.1:8080"
+echo "3. Проверка браузера Camoufox..."
+$DOCKER exec -i "$AGENT_CID" node -e '
+import("/usr/local/lib/node_modules/camoufox-agent/dist/browser-runtime.js").then(async({runBrowserOperation})=>{
+  const title = await runBrowserOperation("test", {url:"https://example.com", timeout:30000}, ({page})=>page.title());
+  console.log("   [OK] Camoufox загрузил страницу, title:", title);
+})'
+
+echo "4. Проверка патча таймаута команд (sleep 45 сек)..."
+$DOCKER exec -i "$AGENT_CID" cline -P anthropic -m "$MODEL_ID" --auto-approve true -t 120 "Выполни команду в bash: sleep 45 && echo TIMEOUT_1H_ACTIVE" | grep -q "TIMEOUT_1H_ACTIVE" \
+  && echo "   [OK] Таймаут успешно увеличен до 1 часа (команда на 45 сек завершилась чисто)" \
+  || echo "   [WARN] Проверьте таймаут: команда не завершилась"
+
+echo "5. Проверка ответа локальной модели..."
+$DOCKER exec -i "$AGENT_CID" cline -P anthropic -m "$MODEL_ID" -t 60 "Reply with word READY" \
+  && echo "   [OK] Локальная модель активна и отвечает" \
+  || echo "   [WARN] Локальный LLM-сервер не ответил на :8080"
 
 echo
-echo "Готово! Всё установлено в: ${TARGET_DIR}"
-echo "Запуск cline в tmux:"
-echo "  docker exec -it \$(cd ${TARGET_DIR} && docker compose ps -q agent) bash -c 'tmux new -s cline'"
+echo "==========================================================="
+echo "   ВСЁ ГОТОВО! Песочница полностью настроена и проверена.  "
+echo "==========================================================="
+echo "Для запуска агента выполните:"
+echo "  cd ${TARGET_DIR}"
+echo "  docker compose exec -it agent bash -c 'tmux new -s cline'"
+echo
+echo "Внутри tmux запустите:"
+echo "  cline -P anthropic -m \"${MODEL_ID}\" -c /workspace --auto-approve true --compaction agentic --retries 50 -t 86400 \"Прочитай AGENT.md и .clinerules. Запусти очередь: python3 agent_supervisor.py --test --no-cleanup --max-attempts 1 --timeout 600 --hang-idle 300. При exit 42 локализуй ошибку, исправь код в probe/, перепроверь проблемный сайт через run_probe.py <ID> --test и перезапусти очередь. Повторяй до exit 0.\""

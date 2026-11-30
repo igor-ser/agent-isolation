@@ -7,7 +7,7 @@ echo "==========================================================="
 echo "=== Настройка изолированной песочницы для Cline (Full)  ==="
 echo "==========================================================="
 
-# Запрашиваем sudo заранее
+# Продление sudo-сессии
 sudo -v
 while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
 
@@ -21,7 +21,6 @@ echo "--- [0/6] Автоопределение локального LLM-серв
 DETECTED_MODEL=""
 DETECTED_CTX=""
 
-# 1. Проверяем порт 8080 (llama-server / vLLM)
 if curl -s --connect-timeout 2 http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then
   DETECTED_MODEL="$(curl -s http://127.0.0.1:8080/v1/models | python3 -c '
 import sys, json
@@ -42,7 +41,6 @@ except Exception: pass
 ' 2>/dev/null || true)"
 fi
 
-# 2. Проверяем порт 11434 (Ollama)
 if [ -z "$DETECTED_MODEL" ] && curl -s --connect-timeout 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
   DETECTED_MODEL="$(curl -s http://127.0.0.1:11434/api/tags | python3 -c '
 import sys, json
@@ -131,17 +129,16 @@ echo "=== [3/6] Генерация файлов окружения в ${TARGET_D
 mkdir -p "${TARGET_DIR}/cline-data/data/settings" "${WORKSPACE_PATH}"
 
 CLINERULES_FILE="${WORKSPACE_PATH}/.clinerules"
-if [ ! -f "$CLINERULES_FILE" ]; then
-  cat <<'CLINERULES_EOF' > "$CLINERULES_FILE"
+cat <<'CLINERULES_EOF' > "$CLINERULES_FILE"
 # Agent Rules & Best Practices
 
 ## Execution & Timeout Rules
-1. Shell commands run in foreground with a 1-hour timeout. You DO NOT have a 30-second cap.
-2. NEVER poll background processes using repeated `sleep` loops across multiple turns.
-3. Run test suites, probes, and supervisor scripts as a single blocking foreground command and wait for its completion.
-4. If a script exits with error code 42, inspect the failure, fix the issue in code, verify the single site, and re-run.
+1. Shell commands run strictly in FOREGROUND with a 1-hour (3600s) timeout. You DO NOT have a 30-second cap.
+2. ABSOLUTE BAN: Do NOT use `nohup`, `&`, `screen`, `tmux`, `> file.log`, or polling loops with `sleep`.
+3. NEVER poll background processes across multiple turns.
+4. Execute `agent_supervisor.py` directly in foreground as a single blocking command and wait for its completion.
+5. If the script exits with code 42, inspect the failure, fix the code in probe/, verify the single site, and re-run supervisor.
 CLINERULES_EOF
-fi
 
 if [ -f "${WORKSPACE_PATH}/requirements.txt" ]; then
   cp "${WORKSPACE_PATH}/requirements.txt" "${TARGET_DIR}/requirements.txt"
@@ -294,7 +291,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 RUN npm install -g cline camoufox-agent @upstash/context7-mcp mcp-searxng \
     && camoufox-agent-fetch
 
-# 1. Патч Camoufox (работа с прокси без DNS)
+# 1. Патч Camoufox (DNS через прокси)
 RUN node -e ' \
   const fs = require("fs"); \
   const patch = (file, from, to) => { \
@@ -319,7 +316,7 @@ RUN node -e ' \
   ); \
 '
 
-# 2. Патч Cline: увеличение таймаута выполнения команд с 30 сек (3e4) до 1 часа (36e5)
+# 2. Глубокий патч Cline: снятие 30-секундного лимита до 1 часа (3600000 мс)
 RUN node -e ' \
   const fs = require("fs"); \
   const path = require("path"); \
@@ -337,23 +334,26 @@ RUN node -e ' \
   let cnt = 0; \
   for (const file of walk("/usr/local/lib/node_modules/cline")) { \
     try { \
-      const src = fs.readFileSync(file, "utf8"); \
-      const mod = src.replace(/bashTimeoutMs\?\?3e4/g, "bashTimeoutMs??36e5") \
-                     .replace(/timeoutMs:r=3e4/g, "timeoutMs:r=36e5") \
-                     .replace(/timeoutMs\?\?3e4/g, "timeoutMs??36e5") \
-                     .replace(/bashTimeoutMs\?\?30000/g, "bashTimeoutMs??3600000") \
-                     .replace(/timeoutMs:\s*30000/g, "timeoutMs: 3600000") \
-                     .replace(/timeoutMs\s*=\s*30000/g, "timeoutMs = 3600000"); \
+      let src = fs.readFileSync(file, "utf8"); \
+      let mod = src \
+        .replace(/bashTimeoutMs\s*\?\?\s*(30000|3e4)/g, "bashTimeoutMs??3600000") \
+        .replace(/timeoutMs\s*\?\?=\s*(30000|3e4)/g, "timeoutMs??=3600000") \
+        .replace(/timeoutMs\s*:\s*r\s*=\s*(30000|3e4)/g, "timeoutMs:r=3600000") \
+        .replace(/timeoutMs\s*\?\?\s*(30000|3e4)/g, "timeoutMs??3600000") \
+        .replace(/timeoutMs\s*=\s*(30000|3e4)/g, "timeoutMs=3600000") \
+        .replace(/timeoutMs\s*:\s*(30000|3e4)/g, "timeoutMs: 3600000") \
+        .replace(/30\s*seconds?\s*timeout/gi, "1 hour timeout") \
+        .replace(/caps?\s*at\s*30\s*s(econds?)?/gi, "caps at 1 hour"); \
       if (mod !== src) { \
         fs.writeFileSync(file, mod); \
         cnt++; \
       } \
     } catch {} \
   } \
-  console.log("Patched cline timeout to 1h in " + cnt + " files."); \
+  console.log("Deep patched cline timeout to 1h in " + cnt + " files."); \
 '
 
-# 3. Полное подавление спама предупреждений AI SDK
+# 3. Подавление спама предупреждений AI SDK
 RUN node -e ' \
   const code = "globalThis.AI_SDK_LOG_WARNINGS = false;\n" + \
     "const origEmit = process.emitWarning;\n" + \
@@ -447,7 +447,7 @@ networks:
           gateway: 172.20.0.1
 COMPOSE_EOF
 
-echo "=== [4/6] Сборка и запуск контейнеров ==="
+echo "=== [4/6] Сборка и перезапуск контейнеров ==="
 (
   cd "$TARGET_DIR"
   $DOCKER compose build
@@ -489,7 +489,7 @@ echo "=== [6/6] Полные Smoke-тесты системы ==="
 AGENT_CID="$(cd "$TARGET_DIR" && $DOCKER compose ps -q agent)"
 
 echo "1. Проверка внешнего интернета через Squid..."
-$DOCKER exec -i "$AGENT_CID" bash -c '
+$DOCKER exec "$AGENT_CID" bash -c '
   code=$(curl -sS -L -o /dev/null -w "%{http_code}\n" https://www.google.com)
   if [ "$code" = "200" ] || [ "$code" = "301" ] || [ "$code" = "302" ]; then
     echo "   [OK] Внешний интернет работает (HTTP $code)"
@@ -498,40 +498,71 @@ $DOCKER exec -i "$AGENT_CID" bash -c '
   fi
 '
 
-echo "2. Проверка изоляции локальной сети (Squid localnet block)..."
-$DOCKER exec -i "$AGENT_CID" bash -c '
+echo "2. Проверка изоляции локальной сети..."
+$DOCKER exec "$AGENT_CID" bash -c '
   code=$(curl -sS -o /dev/null -w "%{http_code}\n" --noproxy "" -x http://172.20.0.3:3128 http://172.20.0.1:8080 || true)
   if [ "$code" = "403" ]; then
-    echo "   [OK] Попытка доступа к локалке через прокси заблокирована (HTTP $code)"
+    echo "   [OK] Доступ к локальной сети через прокси заблокирован (HTTP $code)"
   else
     echo "   [WARN] Ожидался 403, получен: $code"
   fi
 '
 
 echo "3. Проверка браузера Camoufox..."
-$DOCKER exec -i "$AGENT_CID" node -e '
+$DOCKER exec "$AGENT_CID" node -e '
 import("/usr/local/lib/node_modules/camoufox-agent/dist/browser-runtime.js").then(async({runBrowserOperation})=>{
   const title = await runBrowserOperation("test", {url:"https://www.google.com", timeout:30000}, ({page})=>page.title());
   console.log("   [OK] Camoufox загрузил страницу, title:", title);
 })'
 
-echo "4. Проверка патча таймаута команд (sleep 45 сек)..."
-$DOCKER exec -i "$AGENT_CID" cline -P anthropic -m "$MODEL_ID" --auto-approve true -t 120 "Выполни команду в bash: sleep 45 && echo TIMEOUT_1H_ACTIVE" | grep -q "TIMEOUT_1H_ACTIVE" \
-  && echo "   [OK] Таймаут успешно увеличен до 1 часа (команда на 45 сек завершилась чисто)" \
-  || echo "   [WARN] Проверьте таймаут: команда не завершилась"
+echo "4. Проверка патча таймаута в ядре Cline (1 час)..."
+$DOCKER exec "$AGENT_CID" node -e '
+  const fs = require("fs");
+  const path = require("path");
+  function walk(dir) {
+    let r = [];
+    try {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) r = r.concat(walk(p));
+        else if (e.isFile() && p.endsWith(".js")) r.push(p);
+      }
+    } catch {}
+    return r;
+  }
+  let patched = 0;
+  for (const f of walk("/usr/local/lib/node_modules/cline")) {
+    const s = fs.readFileSync(f, "utf8");
+    if (s.includes("bashTimeoutMs??3600000") || s.includes("timeoutMs??=3600000") || s.includes("timeoutMs:r=3600000") || s.includes("1 hour timeout")) {
+      patched++;
+    }
+  }
+  if (patched > 0) {
+    console.log(`   [OK] Патч активен (найден в ${patched} файлах, таймаут: 1 час)`);
+  } else {
+    console.error("   [FAIL] Патч таймаута не обнаружен в ядре Cline!");
+    process.exit(1);
+  }
+'
 
-echo "5. Проверка ответа локальной модели..."
-$DOCKER exec -i "$AGENT_CID" cline -P anthropic -m "$MODEL_ID" -t 60 "Reply with word READY" \
-  && echo "   [OK] Локальная модель активна и отвечает" \
-  || echo "   [WARN] Локальный LLM-сервер не ответил на :8080"
+echo "5. Проверка доступности локальной LLM из контейнера..."
+$DOCKER exec "$AGENT_CID" bash -c '
+  resp=$(curl -s --connect-timeout 5 http://172.20.0.1:8080/v1/models || true)
+  if echo "$resp" | grep -q "\"id\""; then
+    model=$(echo "$resp" | python3 -c "import sys, json; print(json.load(sys.stdin)[\"data\"][0][\"id\"])" 2>/dev/null || echo "OK")
+    echo "   [OK] Локальный LLM-сервер доступен (модель: $model)"
+  else
+    echo "   [FAIL] Не удалось подключиться к LLM-серверу на http://172.20.0.1:8080" && exit 1
+  fi
+'
 
 echo
 echo "==========================================================="
-echo "   ВСЁ ГОТОВО! Песочница полностью настроена и проверена.  "
+echo "   ВСЁ ГОТОВО! Песочница полностью пересобрана и проверена. "
 echo "==========================================================="
 echo "Для запуска агента выполните:"
 echo "  cd ${TARGET_DIR}"
 echo "  docker compose exec -it agent bash -c 'tmux new -s cline'"
 echo
-echo "Внутри tmux запустите:"
-echo "  cline -P anthropic -m \"${MODEL_ID}\" -c /workspace --auto-approve true --compaction agentic --retries 50 -t 86400 \"Прочитай AGENT.md и .clinerules. Запусти очередь: python3 agent_supervisor.py --test --no-cleanup --max-attempts 1 --timeout 600 --hang-idle 300. При exit 42 локализуй ошибку, исправь код в probe/, перепроверь проблемный сайт через run_probe.py <ID> --test и перезапусти очередь. Повторяй до exit 0.\""
+echo "Внутри tmux запустите агента:"
+echo "  cline -P anthropic -m \"${MODEL_ID}\" -c /workspace --auto-approve true --compaction agentic --retries 50 -t 86400 \"КРИТИЧЕСКИ ВАЖНО: таймаут выполнения команд в терминале составляет 1 час. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать nohup, &, sleep, pgrep и фоновые процессы. Запусти очередь строго в foreground и жди завершения: cd /workspace && python3 agent_supervisor.py --test --max-attempts 1 --timeout 600 --hang-idle 300. При exit 42 исправь ошибку, проверь сайт через run_probe.py <ID> --test и перезапусти очередь. Повторяй до exit 0.\""

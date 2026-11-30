@@ -11,11 +11,63 @@ TARGET_DIR="${TARGET_DIR:-${HOME}/isolated-agent}"
 read -rp "Путь к проекту на хосте (смонтируется в /workspace) [${TARGET_DIR}/workspace]: " WORKSPACE_PATH
 WORKSPACE_PATH="${WORKSPACE_PATH:-${TARGET_DIR}/workspace}"
 
-read -rp "ID локальной модели [your-local-model-id]: " MODEL_ID
-MODEL_ID="${MODEL_ID:-your-local-model-id}"
+echo "--- Поиск активного локального LLM-сервера ---"
+DETECTED_MODEL=""
+DETECTED_CTX=""
 
-read -rp "Контекстное окно модели [200000]: " MODEL_CONTEXT_WINDOW
-MODEL_CONTEXT_WINDOW="${MODEL_CONTEXT_WINDOW:-200000}"
+# 1. Проверяем стандартный OpenAI/Anthropic эндпоинт на 127.0.0.1:8080
+if curl -s --connect-timeout 2 http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then
+  DETECTED_MODEL="$(curl -s http://127.0.0.1:8080/v1/models | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    models = [m.get("id") for m in data.get("data", []) if m.get("id")]
+    if models:
+        print(models[0])
+except Exception:
+    pass
+' 2>/dev/null || true)"
+
+  # Пытаемся автоматически вытащить размер контекста (props в llama-server)
+  DETECTED_CTX="$(curl -s --connect-timeout 2 http://127.0.0.1:8080/props 2>/dev/null | python3 -c '
+import sys, json
+try:
+    props = json.load(sys.stdin)
+    ctx = props.get("default_generation_settings", {}).get("n_ctx")
+    if ctx: print(ctx)
+except Exception:
+    pass
+' 2>/dev/null || true)"
+fi
+
+# 2. Если на 8080 ничего нет, проверяем Ollama на 11434
+if [ -z "$DETECTED_MODEL" ] && curl -s --connect-timeout 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+  DETECTED_MODEL="$(curl -s http://127.0.0.1:11434/api/tags | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    models = [m.get("name") for m in data.get("models", []) if m.get("name")]
+    if models:
+        print(models[0])
+except Exception:
+    pass
+' 2>/dev/null || true)"
+fi
+
+DEFAULT_MODEL="${DETECTED_MODEL:-qwen3.8-flash-next-unsloth-ud-q3_k_xl}"
+DEFAULT_CTX="${DETECTED_CTX:-200000}"
+
+if [ -n "$DETECTED_MODEL" ]; then
+  echo "✔ Найдена активная модель: ${DETECTED_MODEL}"
+else
+  echo "ℹ Сервер на :8080 не ответил (будет использован дефолт)"
+fi
+
+read -rp "ID локальной модели [${DEFAULT_MODEL}]: " MODEL_ID
+MODEL_ID="${MODEL_ID:-${DEFAULT_MODEL}}"
+
+read -rp "Контекстное окно модели [${DEFAULT_CTX}]: " MODEL_CONTEXT_WINDOW
+MODEL_CONTEXT_WINDOW="${MODEL_CONTEXT_WINDOW:-${DEFAULT_CTX}}"
 
 read -rp "Внешний Postgres host (оставьте пустым, если БД не нужна): " PG_TARGET_HOST
 PG_USER="agent_ro"
@@ -83,6 +135,7 @@ fi
 echo "=== [3/6] Генерация файлов в ${TARGET_DIR} ==="
 mkdir -p "${TARGET_DIR}/cline-data/data/settings" "${WORKSPACE_PATH}"
 
+# Создаем или дополняем .clinerules
 CLINERULES_FILE="${WORKSPACE_PATH}/.clinerules"
 if [ ! -f "$CLINERULES_FILE" ]; then
   cat <<'EOF' > "$CLINERULES_FILE"

@@ -1,0 +1,58 @@
+services:
+  proxy:
+    image: ubuntu/squid:latest
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+    networks:
+      internet_net:
+      isolated_net:
+        ipv4_address: 172.20.0.3
+    restart: unless-stopped
+
+  agent:
+    build: .
+    runtime: runsc
+    env_file:
+      - .env
+    volumes:
+      - ${WORKSPACE_PATH:-./workspace}:/workspace
+      - ./cline-data:/root/.cline
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "proxy:172.20.0.3"
+    environment:
+      - LANG=C.UTF-8
+      - LC_ALL=C.UTF-8
+      - VIRTUAL_ENV=/opt/venv
+      - HTTP_PROXY=http://172.20.0.3:3128
+      - HTTPS_PROXY=http://172.20.0.3:3128
+      - http_proxy=http://172.20.0.3:3128
+      - https_proxy=http://172.20.0.3:3128
+      - NO_PROXY=172.20.0.1,172.20.0.2,172.20.0.3,proxy,host.docker.internal,localhost,127.0.0.1
+      - no_proxy=172.20.0.1,172.20.0.2,172.20.0.3,proxy,host.docker.internal,localhost,127.0.0.1
+      - NODE_USE_ENV_PROXY=1
+      - CAMOUFOX_DEFAULT_PROXY=http://proxy:3128
+      - CAMOUFOX_MCP_ALLOWED_PRIVATE_HOSTS=proxy
+      - CAMOUFOX_MCP_NETWORK_SANDBOX=1
+      - LLM_API_BASE=${LLM_API_BASE:-http://172.20.0.1:8080/v1}
+      - PG_HOST=${PG_HOST:-172.20.0.1}
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
+          pids: 512
+    networks:
+      isolated_net:
+        ipv4_address: 172.20.0.2
+    restart: unless-stopped
+
+networks:
+  internet_net:
+    driver: bridge
+  isolated_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+          gateway: 172.20.0.1

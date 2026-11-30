@@ -1,2 +1,0 @@
-# Add Python packages required by your project inside /opt/venv
-# psycopg2-binary

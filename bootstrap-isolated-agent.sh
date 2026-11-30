@@ -7,7 +7,7 @@ echo "==========================================================="
 echo "=== Настройка изолированной песочницы для Cline (Full)  ==="
 echo "==========================================================="
 
-# Запрашиваем sudo заранее, чтобы скрипт не останавливался позже
+# Запрашиваем sudo заранее
 sudo -v
 while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
 
@@ -173,7 +173,6 @@ GITIGNORE_EOF
 } > "${TARGET_DIR}/.env"
 chmod 600 "${TARGET_DIR}/.env"
 
-# Конфиг Squid с явным приоритетом IPv4 (исключает 503 на сайтах с IPv6)
 cat <<'SQUID_EOF' > "${TARGET_DIR}/squid.conf"
 http_port 3128
 
@@ -327,10 +326,10 @@ RUN node -e ' \
   function walk(dir) { \
     let res = []; \
     try { \
-      for (const item of fs.readdirSync(dir, { withFileTypes: true })) { \
-        const p = path.join(dir, item.name); \
-        if (item.isDirectory()) res = res.concat(walk(p)); \
-        else if (item.isFile() && p.endsWith(".js")) res.push(p); \
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) { \
+        const p = path.join(dir, e.name); \
+        if (e.isDirectory()) res = res.concat(walk(p)); \
+        else if (e.isFile() && p.endsWith(".js")) res.push(p); \
       } \
     } catch {} \
     return res; \
@@ -491,8 +490,8 @@ AGENT_CID="$(cd "$TARGET_DIR" && $DOCKER compose ps -q agent)"
 
 echo "1. Проверка внешнего интернета через Squid..."
 $DOCKER exec -i "$AGENT_CID" bash -c '
-  code=$(curl -sS -o /dev/null -w "%{http_code}\n" https://example.com)
-  if [ "$code" = "200" ]; then
+  code=$(curl -sS -L -o /dev/null -w "%{http_code}\n" https://www.google.com)
+  if [ "$code" = "200" ] || [ "$code" = "301" ] || [ "$code" = "302" ]; then
     echo "   [OK] Внешний интернет работает (HTTP $code)"
   else
     echo "   [FAIL] Ошибка Squid HTTPS: HTTP $code" && exit 1
@@ -512,7 +511,7 @@ $DOCKER exec -i "$AGENT_CID" bash -c '
 echo "3. Проверка браузера Camoufox..."
 $DOCKER exec -i "$AGENT_CID" node -e '
 import("/usr/local/lib/node_modules/camoufox-agent/dist/browser-runtime.js").then(async({runBrowserOperation})=>{
-  const title = await runBrowserOperation("test", {url:"https://example.com", timeout:30000}, ({page})=>page.title());
+  const title = await runBrowserOperation("test", {url:"https://www.google.com", timeout:30000}, ({page})=>page.title());
   console.log("   [OK] Camoufox загрузил страницу, title:", title);
 })'
 

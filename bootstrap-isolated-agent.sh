@@ -452,7 +452,7 @@ echo "=== [4/6] Сборка и запуск контейнеров ==="
 (
   cd "$TARGET_DIR"
   $DOCKER compose build
-  $DOCKER compose up -d
+  $DOCKER compose up -d --force-recreate
 )
 
 echo "=== [5/6] Настройка systemd socat-мостов ==="
